@@ -38,13 +38,14 @@ module PinterestDL
       ([^\s,;'"&]+)
     /ix
 
-    URL_CREDENTIAL_PATTERN = %r{(https?://[^/\s:@]+:)([^@\s/]+)(@)}i
+    URL_CREDENTIAL_PATTERN = %r{([a-z][a-z0-9+.-]*://)([^/?#\s]*@)}i
 
     module_function
 
     def parse_and_validate_url!(raw_url, allow_local: false, allowed_hosts: nil, https_only: false)
       str = raw_url.to_s.strip
-      raise InvalidURLError.new('URL must not be empty', url: raw_url) if str.empty?
+      safe_url = redact(raw_url.to_s)
+      raise InvalidURLError.new('URL must not be empty', url: safe_url) if str.empty?
 
       uri = URI.parse(str)
       validate_scheme!(uri, raw_url, https_only: https_only)
@@ -54,20 +55,22 @@ module PinterestDL
       validate_allowed_host!(uri, raw_url, allowed_hosts: allowed_hosts, allow_local: allow_local)
       uri
     rescue URI::InvalidURIError => e
-      raise InvalidURLError.new("Malformed URL: #{raw_url}", url: raw_url, cause_error: e)
+      raise InvalidURLError.new("Malformed URL: #{safe_url}", url: safe_url, cause_error: e)
     end
 
     def validate_scheme!(uri, raw_url, https_only: false)
       schemes = https_only ? %w[https] : %w[http https]
       return if schemes.include?(uri.scheme.to_s.downcase)
 
-      raise InvalidURLError.new("Unsupported URL scheme #{uri.scheme.inspect} for #{raw_url}", url: raw_url)
+      safe_url = redact(raw_url.to_s)
+      raise InvalidURLError.new("Unsupported URL scheme #{uri.scheme.inspect} for #{safe_url}", url: safe_url)
     end
 
     def validate_host_presence!(uri, raw_url)
       host = uri.host.to_s.strip
-      raise InvalidURLError.new("Missing host in URL: #{raw_url}", url: raw_url) if host.empty?
-      raise InvalidURLError.new("Invalid host in URL: #{raw_url}", url: raw_url) if host.include?(' ')
+      safe_url = redact(raw_url.to_s)
+      raise InvalidURLError.new("Missing host in URL: #{safe_url}", url: safe_url) if host.empty?
+      raise InvalidURLError.new("Invalid host in URL: #{safe_url}", url: safe_url) if host.include?(' ')
     end
 
     def validate_no_credentials!(uri, raw_url)
@@ -77,16 +80,17 @@ module PinterestDL
     end
 
     def validate_ssrf!(uri, raw_url, allow_local: false)
+      safe_url = redact(raw_url.to_s)
       return if allow_local
 
       host = clean_host(uri.host)
       if host == 'localhost' || host.end_with?('.localhost') || host.end_with?('.local') || host.end_with?('.internal')
-        raise SSRFError.new("Blocked internal host #{host}", url: raw_url)
+        raise SSRFError.new("Blocked internal host #{host}", url: safe_url)
       end
 
       ip = parse_ip(host)
       if ip
-        raise SSRFError.new("Blocked internal IP address #{ip}", url: raw_url) if private_ip?(ip)
+        raise SSRFError.new("Blocked internal IP address #{ip}", url: safe_url) if private_ip?(ip)
 
         return
       end
@@ -94,7 +98,7 @@ module PinterestDL
       return if trusted_domain?(host)
 
       resolve_ips(host).each do |resolved|
-        raise SSRFError.new("Host #{host} resolved to restricted address #{resolved}", url: raw_url) if private_ip?(resolved)
+        raise SSRFError.new("Host #{host} resolved to restricted address #{resolved}", url: safe_url) if private_ip?(resolved)
       end
     end
 
@@ -109,7 +113,7 @@ module PinterestDL
       end
       return if matched
 
-      raise InvalidURLError.new("Host #{host.inspect} is not in the allowed host list", url: raw_url)
+      raise InvalidURLError.new("Host #{host.inspect} is not in the allowed host list", url: redact(raw_url.to_s))
     end
 
     def pinterest_host?(host)
@@ -188,7 +192,7 @@ module PinterestDL
       return '' if text.nil?
 
       sanitized = text.to_s.dup
-      sanitized.gsub!(URL_CREDENTIAL_PATTERN, '\1[REDACTED]\3')
+      sanitized.gsub!(URL_CREDENTIAL_PATTERN, '\1[REDACTED]@')
       sanitized.gsub!(SENSITIVE_KEY_PATTERN, '\1\2[REDACTED]')
       sanitized
     end

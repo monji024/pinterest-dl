@@ -567,4 +567,402 @@ class DownloaderTest < Minitest::Test
     assert_equal 2 * 1024 * 1024, downloader.parse_speed_limit('2MB')
     assert_raises(ArgumentError) { downloader.parse_speed_limit('invalid_speed') }
   end
+
+  def test_19_rejects_empty_download_body
+    Dir.mktmpdir do |dir|
+      client = FakeClient.new(
+        { /pinimg/ => '' },
+        raw_headers: { /pinimg/ => { 'content-type' => 'image/jpeg', 'content-length' => '0' } }
+      )
+      downloader = PinterestDL::Downloader.new(client: client, config: PinterestDL::Configuration.new(resume: false))
+      path = File.join(dir, 'empty.jpg')
+
+      assert_raises(PinterestDL::IncompleteDownloadError) do
+        downloader.download('https://i.pinimg.com/originals/empty.jpg', path: path, resume: false)
+      end
+      refute File.exist?(path)
+      assert_empty Dir.glob(File.join(dir, '*.part*'))
+    end
+  end
+
+  def test_20_incomplete_stream_preserves_part_for_resume
+    server = TCPServer.new('127.0.0.1', 0)
+    port = server.addr[1]
+    payload = JPEG_DATA + ('A' * 20).b
+    thread = Thread.new do
+      sock = server.accept
+      drain_headers(sock)
+      headers = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: #{payload.bytesize + 100}\r\nConnection: close\r\n\r\n"
+      sock.write headers
+      sock.write payload
+      sock.close
+    rescue StandardError
+      nil
+    end
+
+    Dir.mktmpdir do |dir|
+      config = PinterestDL::Configuration.new(allow_local_network: true, resume: true, max_retries: 0)
+      config.logger.level = Logger::FATAL
+      downloader = PinterestDL::Downloader.new(client: PinterestDL::Client.new(config: config), config: config)
+      path = File.join(dir, 'partial.jpg')
+
+      assert_raises(PinterestDL::IncompleteDownloadError) do
+        downloader.download("http://127.0.0.1:#{port}/partial.jpg", path: path, resume: true)
+      end
+      assert_equal payload, File.binread("#{path}.part")
+      refute File.exist?(path)
+    end
+  ensure
+    thread&.kill
+    server&.close
+  end
+
+  def test_21_progress_callback_failure_preserves_part_when_resuming
+    server = TCPServer.new('127.0.0.1', 0)
+    port = server.addr[1]
+    payload = JPEG_DATA + ('P' * 200).b
+    thread = Thread.new do
+      sock = server.accept
+      drain_headers(sock)
+      headers = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n"
+      sock.write headers
+      sock.write payload
+      sock.flush
+      sleep 0.05
+      sock.close
+    rescue StandardError
+      nil
+    end
+
+    Dir.mktmpdir do |dir|
+      config = PinterestDL::Configuration.new(allow_local_network: true, resume: true, max_retries: 0)
+      config.logger.level = Logger::FATAL
+      downloader = PinterestDL::Downloader.new(client: PinterestDL::Client.new(config: config), config: config)
+      path = File.join(dir, 'paused.jpg')
+      paused = false
+
+      error = assert_raises(PinterestDL::DownloadError) do
+        downloader.download("http://127.0.0.1:#{port}/paused.jpg", path: path, resume: true) do |*_args|
+          next if paused
+
+          paused = true
+          raise 'pause requested'
+        end
+      end
+      assert_includes error.message, 'pause requested'
+      assert File.exist?("#{path}.part")
+      refute File.exist?(path)
+    end
+  ensure
+    thread&.kill
+    server&.close
+  end
+
+  def test_22_mid_stream_retry_replaces_partial_attempt
+    server = TCPServer.new('127.0.0.1', 0)
+    port = server.addr[1]
+    full = JPEG_DATA + ('R' * 200).b
+    first = JPEG_DATA + ('X' * 50).b
+    thread = Thread.new do
+      sock = server.accept
+      drain_headers(sock)
+      sock.write "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+      sock.write "#{first.bytesize.to_s(16)}\r\n#{first}\r\n"
+      sock.flush
+      sock.close
+
+      sock2 = server.accept
+      drain_headers(sock2)
+      sock2.write "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+      sock2.write "#{full.bytesize.to_s(16)}\r\n#{full}\r\n0\r\n\r\n"
+      sock2.flush
+      sock2.close
+    rescue StandardError
+      nil
+    end
+
+    Dir.mktmpdir do |dir|
+      config = PinterestDL::Configuration.new(
+        allow_local_network: true, resume: false, max_retries: 2, retry_wait: 0.01, retry_jitter: 0
+      )
+      config.logger.level = Logger::FATAL
+      downloader = PinterestDL::Downloader.new(client: PinterestDL::Client.new(config: config), config: config)
+      path = File.join(dir, 'retry.jpg')
+
+      downloader.download("http://127.0.0.1:#{port}/retry.jpg", path: path, resume: false)
+      assert_equal full, File.binread(path)
+    end
+  ensure
+    thread&.kill
+    server&.close
+  end
+
+  def test_23_concurrent_same_path_downloads_use_isolated_parts
+    server = TCPServer.new('127.0.0.1', 0)
+    port = server.addr[1]
+    payload_a = JPEG_DATA + ('A' * 600).b
+    payload_b = JPEG_DATA + ('B' * 600).b
+    a_paused = Queue.new
+    release_a = Queue.new
+    send_a_rest = Queue.new
+    thread = Thread.new do
+      sock_a = server.accept
+      drain_headers(sock_a)
+      sock_a.write "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: #{payload_a.bytesize}\r\nConnection: close\r\n\r\n"
+      sock_a.write payload_a.byteslice(0, 500)
+      sock_a.flush
+
+      sock_b = server.accept
+      drain_headers(sock_b)
+      sock_b.write "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: #{payload_b.bytesize}\r\nConnection: close\r\n\r\n"
+      sock_b.write payload_b
+      sock_b.flush
+      sock_b.close
+
+      send_a_rest.pop
+      sock_a.write payload_a.byteslice(500..-1)
+      sock_a.flush
+      sock_a.close
+    rescue StandardError
+      nil
+    end
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'same.jpg')
+      config_a = PinterestDL::Configuration.new(allow_local_network: true, resume: true, max_retries: 0)
+      config_b = PinterestDL::Configuration.new(allow_local_network: true, resume: true, max_retries: 0)
+      config_a.logger.level = Logger::FATAL
+      config_b.logger.level = Logger::FATAL
+      downloader_a = PinterestDL::Downloader.new(client: PinterestDL::Client.new(config: config_a), config: config_a)
+      downloader_b = PinterestDL::Downloader.new(client: PinterestDL::Client.new(config: config_b), config: config_b)
+      result = {}
+      paused = false
+
+      thread_a = Thread.new do
+        downloader_a.download("http://127.0.0.1:#{port}/a.jpg", path: path, resume: true) do |*_args|
+          next if paused
+
+          paused = true
+          a_paused << true
+          release_a.pop
+        end
+        result[:a] = :success
+      rescue StandardError => e
+        result[:a] = e
+      end
+
+      a_paused.pop
+      thread_b = Thread.new do
+        downloader_b.download("http://127.0.0.1:#{port}/b.jpg", path: path, resume: true)
+        result[:b] = :success
+      rescue StandardError => e
+        result[:b] = e
+      end
+
+      assert thread_b.join(5), 'second download did not finish while first was paused'
+      assert_equal :success, result[:b]
+      assert_equal payload_b, File.binread(path)
+
+      release_a << true
+      send_a_rest << true
+      assert thread_a.join(5), 'first download did not finish'
+      assert_equal :success, result[:a]
+      assert_equal payload_a, File.binread(path)
+    end
+  ensure
+    thread&.kill
+    server&.close
+  end
+
+  def test_24_resume_rejects_part_shrunk_during_mid_stream_retry
+    server = TCPServer.new('127.0.0.1', 0)
+    port = server.addr[1]
+    full = JPEG_DATA + ('S' * 100).b
+    total_len = full.bytesize
+    initial = full.byteslice(0, 20)
+    first_chunk = full.byteslice(0, 5)
+    rest = full.byteslice(20..-1)
+    thread = Thread.new do
+      sock = server.accept
+      drain_headers(sock)
+      sock.write "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+      sock.write "#{first_chunk.bytesize.to_s(16)}\r\n#{first_chunk}\r\n"
+      sock.flush
+      sock.close
+
+      sock2 = server.accept
+      drain_headers(sock2)
+      sock2.write(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: image/jpeg\r\n" \
+        "Content-Range: bytes 20-#{total_len - 1}/#{total_len}\r\n" \
+        "Content-Length: #{rest.bytesize}\r\nConnection: close\r\n\r\n#{rest}"
+      )
+      sock2.flush
+      sock2.close
+    rescue StandardError
+      nil
+    end
+
+    Dir.mktmpdir do |dir|
+      config = PinterestDL::Configuration.new(
+        allow_local_network: true,
+        resume: true,
+        max_retries: 2,
+        retry_wait: 0.01,
+        retry_jitter: 0
+      )
+      config.logger.level = Logger::FATAL
+      downloader = PinterestDL::Downloader.new(client: PinterestDL::Client.new(config: config), config: config)
+      path = File.join(dir, 'shrunk.jpg')
+      File.binwrite("#{path}.part", initial)
+
+      error = assert_raises(PinterestDL::InvalidResponseError) do
+        downloader.download("http://127.0.0.1:#{port}/shrunk.jpg", path: path, resume: true)
+      end
+      assert_includes error.message, 'part file'
+      refute File.exist?(path)
+      refute File.exist?("#{path}.part")
+    end
+  ensure
+    thread&.kill
+    server&.close
+  end
+
+  def test_25_direct_resume_rejects_part_shrunk_before_response
+    Dir.mktmpdir do |dir|
+      full = JPEG_DATA + ('T' * 80).b
+      total_len = full.bytesize
+      rest = full.byteslice(20..-1)
+      path = File.join(dir, 'direct_shrunk.jpg')
+      File.binwrite("#{path}.part", full.byteslice(0, 20))
+      client = FakeClient.new(
+        {
+          /pinimg/ => proc do
+            File.truncate("#{path}.part", 5)
+            rest
+          end
+        },
+        raw_headers: {
+          /pinimg/ => {
+            'status' => '206',
+            'content-type' => 'image/jpeg',
+            'content-range' => "bytes 20-#{total_len - 1}/#{total_len}",
+            'content-length' => rest.bytesize.to_s
+          }
+        }
+      )
+      downloader = PinterestDL::Downloader.new(client: client, config: PinterestDL::Configuration.new(resume: true))
+
+      error = assert_raises(PinterestDL::InvalidResponseError) do
+        downloader.download('https://i.pinimg.com/originals/direct_shrunk.jpg', path: path, resume: true)
+      end
+      assert_includes error.message, 'part file'
+      refute File.exist?(path)
+      refute File.exist?("#{path}.part")
+    end
+  end
+
+  def test_26_nested_same_thread_downloads_use_distinct_parts_and_release_lock
+    Dir.mktmpdir do |dir|
+      outer_url = 'https://i.pinimg.com/originals/outer.jpg'
+      inner_url = 'https://i.pinimg.com/originals/inner.jpg'
+      outer_body = JPEG_DATA + 'OUTER'.b
+      inner_body = JPEG_DATA + 'INNER'.b
+      client = FakeClient.new({ outer_url => outer_body, inner_url => inner_body })
+      downloader = PinterestDL::Downloader.new(
+        client: client,
+        config: PinterestDL::Configuration.new(resume: false, verify_content_type: false)
+      )
+      path = File.join(dir, 'nested.jpg')
+      nested = false
+
+      downloader.download(outer_url, path: path, resume: false) do |*_args|
+        next if nested
+
+        nested = true
+        key = File.expand_path(path)
+        assert PinterestDL::Downloader.instance_variable_get(:@download_locks).key?(key)
+        downloader.download(inner_url, path: path, resume: false)
+        assert PinterestDL::Downloader.instance_variable_get(:@download_locks).key?(key), 'outer download lock was released early'
+      end
+
+      assert nested
+      assert_equal outer_body, File.binread(path)
+      locks = PinterestDL::Downloader.instance_variable_get(:@download_locks)
+      refs = PinterestDL::Downloader.instance_variable_get(:@download_lock_refs)
+      assert_nil locks[File.expand_path(path)]
+      assert_nil refs[File.expand_path(path)]
+    end
+  end
+
+  def test_27_stream_get_handles_nil_response_and_multiple_chunks
+    client = Object.new
+    client.define_singleton_method(:stream_get) do |_url, **_headers, &block|
+      block.call('abc', nil)
+      block.call('def', nil)
+      nil
+    end
+    downloader = PinterestDL::Downloader.new(
+      client: client,
+      config: PinterestDL::Configuration.new(verify_content_type: false)
+    )
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'nil_response.bin')
+      downloader.download('https://i.pinimg.com/originals/nil_response.bin', path: path, resume: false)
+
+      assert_equal 'abcdef', File.binread(path)
+      refute File.exist?("#{path}.part")
+    end
+  end
+
+  def test_28_retry_throttles_cumulative_bandwidth_across_responses
+    response_class = Class.new do
+      attr_reader :code
+
+      def initialize(code)
+        @code = code
+      end
+
+      def [](_name)
+        nil
+      end
+    end
+    first_response = response_class.new('200')
+    second_response = response_class.new('200')
+    client_class = Class.new do
+      def initialize(first, second)
+        @first = first
+        @second = second
+      end
+
+      def stream_get(_url, **)
+        yield('a' * 100, @first)
+        yield('b' * 200, @second)
+        nil
+      end
+    end
+    client = client_class.new(first_response, second_response)
+    downloader = PinterestDL::Downloader.new(
+      client: client,
+      config: PinterestDL::Configuration.new(verify_content_type: false)
+    )
+    throttled = []
+    downloader.define_singleton_method(:throttle_bandwidth) do |bytes, _started_at, _limit|
+      throttled << bytes
+    end
+
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'throttled.bin')
+      downloader.download(
+        'https://i.pinimg.com/originals/throttled.bin',
+        path: path,
+        resume: false,
+        max_speed: 100
+      )
+
+      assert_equal [100, 300], throttled
+      assert_equal 'b' * 200, File.binread(path)
+    end
+  end
 end

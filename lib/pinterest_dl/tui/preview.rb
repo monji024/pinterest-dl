@@ -4,6 +4,7 @@ require 'fileutils'
 require 'json'
 require 'open3'
 require 'tmpdir'
+require 'uri'
 
 module PinterestDL
   module TUI
@@ -497,12 +498,23 @@ module PinterestDL
       end
 
       def candidate_urls(url, large:)
-        sized = if url.include?('i.pinimg.com/')
-                  target = large ? '736x' : '474x'
-                  url.sub(%r{/(?:originals|\d+x)/}, "/#{target}/")
-                else
-                  url
-                end
+        sized = url
+        begin
+          uri = URI.parse(url.to_s)
+          valid_scheme = %w[http https].include?(uri.scheme.to_s.downcase)
+          valid_host = uri.host.to_s.match?(/\Ai\d*\.pinimg\.com\z/i)
+          if valid_scheme && valid_host
+            target = large ? '736x' : '474x'
+            current_path = uri.path.to_s
+            sized_path = current_path.sub(%r{/(?:originals|\d+x)/}, "/#{target}/")
+            if sized_path != current_path
+              uri.path = sized_path
+              sized = uri.to_s
+            end
+          end
+        rescue URI::InvalidURIError
+          sized = url
+        end
         [sized, url].uniq
       end
 

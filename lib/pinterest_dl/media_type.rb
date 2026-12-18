@@ -15,8 +15,8 @@ module PinterestDL
 
     def filter(pins, type)
       case parse(type)
-      when :image then pins.select { |p| p[:image_url] && !p[:video_url] }
-      when :video then pins.select { |p| p[:video_url] }
+      when :image then pins.select { |p| !p[:image_url].to_s.empty? && p[:video_url].to_s.empty? }
+      when :video then pins.reject { |p| p[:video_url].to_s.empty? }
       else pins
       end
     end

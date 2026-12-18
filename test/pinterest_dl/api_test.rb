@@ -17,6 +17,24 @@ class ApiTest < Minitest::Test
     end
   end
 
+  def test_get_image_url_rejects_malformed_pin_resource_payloads
+    ['[]', 'null', '{"resource_response":[]}'].each do |payload|
+      client = FakeClient.new({ /PinResource/ => payload, %r{pinterest\.com/pin} => '<html></html>' })
+      assert_raises(PinterestDL::NotFoundError) do
+        PinterestDL.get_image_url('https://www.pinterest.com/pin/123/', client: client)
+      end
+    end
+  end
+
+  def test_get_image_url_redacts_credentials_in_invalid_url_error
+    error = assert_raises(PinterestDL::InvalidURLError) do
+      PinterestDL.get_image_url('https://user:supersecret@www.pinterest.com/pin/123/')
+    end
+    refute_includes error.message, 'supersecret'
+    refute_includes error.url.to_s, 'supersecret'
+    assert_includes error.message, '[REDACTED]'
+  end
+
   def test_get_image_url_accepts_pin_it_short_links
     html = '<meta property="og:image" content="https://i.pinimg.com/originals/aa/bb/img.jpg">'
     client = FakeClient.new({ %r{pin\.it/} => html })

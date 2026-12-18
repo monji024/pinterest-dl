@@ -93,15 +93,21 @@ module PinterestDL
     end
 
     def parse_search_response(json)
-      data_node = json.dig('resource_response', 'data')
+      response = json['resource_response']
+      response = {} unless response.is_a?(Hash)
+      data_node = response['data']
       raw_results =
         case data_node
         when Array then data_node
-        when Hash then data_node['results'] || []
+        when Hash then data_node['results'].is_a?(Array) ? data_node['results'] : []
         else []
         end
-      next_bookmarks = json.dig('resource_response', 'bookmark') ||
-                       json.dig('resource', 'options', 'bookmarks')
+      next_bookmarks = response['bookmark']
+      unless next_bookmarks
+        resource = json['resource']
+        options = resource.is_a?(Hash) ? resource['options'] : nil
+        next_bookmarks = options['bookmarks'] if options.is_a?(Hash)
+      end
 
       { pins: raw_results.filter_map { |r| build_pin(r) }, bookmarks: Array(next_bookmarks) }
     end

@@ -21,6 +21,7 @@ module PinterestDL
         @theme = theme || Theme.new
         @icons = Icons.new(theme: @theme)
         @mutex = Mutex.new
+        @load_generation = 0
         @dirty = true
         @resized = false
         @running = false
@@ -100,16 +101,17 @@ module PinterestDL
         clean = query.to_s.strip
         return if clean.empty?
 
-        @mutex.synchronize do
+        generation = @mutex.synchronize do
           @state.search_query = clean
           @state.loading = true
           @state.error_banner = nil
           @state.status_message = nil
           @state.network_status = :checking
           @dirty = true
+          @load_generation += 1
         end
 
-        work = proc { execute_search_query(clean) }
+        work = proc { execute_search_query(clean, generation) }
         async ? spawn_background(&work) : work.call
       end
 
@@ -117,15 +119,16 @@ module PinterestDL
         clean = url.to_s.strip
         return if clean.empty?
 
-        @mutex.synchronize do
+        generation = @mutex.synchronize do
           @state.loading = true
           @state.error_banner = nil
           @state.status_message = nil
           @state.network_status = :checking
           @dirty = true
+          @load_generation += 1
         end
 
-        work = proc { execute_url_load(clean) }
+        work = proc { execute_url_load(clean, generation) }
         async ? spawn_background(&work) : work.call
       end
 
@@ -393,19 +396,19 @@ module PinterestDL
         items[idx] || items.last
       end
 
-      def execute_search_query(query)
+      def execute_search_query(query, generation)
         search_type, limit = @mutex.synchronize { [@state.search_type_for_active_category, @state.search_limit] }
         pins = @session.search(query, limit: limit, type: search_type)
-        apply_loaded_pins(pins)
+        apply_loaded_pins(pins, generation)
       rescue RateLimitError => e
-        record_network_error(:rate_limited, "Rate limited (HTTP 429): #{e.message}")
+        record_network_error(:rate_limited, "Rate limited (HTTP 429): #{e.message}", generation)
       rescue NetworkError => e
-        record_network_error(:offline, "Network error: #{e.message}")
+        record_network_error(:offline, "Network error: #{e.message}", generation)
       rescue PinterestDL::Error, StandardError => e
-        record_network_error(:online, e.message)
+        record_network_error(:online, e.message, generation)
       end
 
-      def execute_url_load(url)
+      def execute_url_load(url, generation)
         limit = @mutex.synchronize { @state.search_limit }
         pins = if url.match?(PinterestDL::PIN_URL_PATTERN)
                  media = @session.get_media(url, quality: @state.image_quality)
@@ -422,18 +425,20 @@ module PinterestDL
                else
                  @session.board(url, limit: limit)
                end
-        @mutex.synchronize { @state.search_query = url }
-        apply_loaded_pins(pins)
+        @mutex.synchronize { @state.search_query = url if generation == @load_generation }
+        apply_loaded_pins(pins, generation)
       rescue RateLimitError => e
-        record_network_error(:rate_limited, "Rate limited (HTTP 429): #{e.message}")
+        record_network_error(:rate_limited, "Rate limited (HTTP 429): #{e.message}", generation)
       rescue NetworkError => e
-        record_network_error(:offline, "Network error: #{e.message}")
+        record_network_error(:offline, "Network error: #{e.message}", generation)
       rescue PinterestDL::Error, StandardError => e
-        record_network_error(:online, e.message)
+        record_network_error(:online, e.message, generation)
       end
 
-      def apply_loaded_pins(pins)
+      def apply_loaded_pins(pins, generation)
         @mutex.synchronize do
+          next if generation != @load_generation
+
           @state.replace_pins(pins)
           @state.loading = false
           @state.network_status = @session.config.proxy.to_s.empty? ? :online : :proxy
@@ -442,8 +447,10 @@ module PinterestDL
         end
       end
 
-      def record_network_error(net_status, message)
+      def record_network_error(net_status, message, generation)
         @mutex.synchronize do
+          next if generation != @load_generation
+
           @state.loading = false
           @state.network_status = net_status
           @state.error_banner = message.to_s

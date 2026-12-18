@@ -80,6 +80,27 @@ class PinDataExtractorTest < Minitest::Test
     assert_equal 'https://i.pinimg.com/1200x/a.jpg', PinterestDL::Extractors::PinData.best_image_url(pin)
   end
 
+  def test_handles_malformed_nested_media_and_creator_fields
+    pin = {
+      'id' => '9',
+      'pinner' => [],
+      'native_creator' => 'not-a-hash',
+      'images' => [{ 'url' => 'https://i.pinimg.com/originals/list.jpg', 'width' => { 'x' => 1 }, 'height' => [] }],
+      'videos' => []
+    }
+
+    assert_equal 'https://i.pinimg.com/originals/list.jpg', PinterestDL::Extractors::PinData.best_image_url(pin)
+    assert_nil PinterestDL::Extractors::PinData.extract_creator(pin)
+    assert_nil PinterestDL::Extractors::PinData.first_video_url(pin)
+
+    pin['videos'] = {
+      'video_list' => {
+        'V_720P' => { 'url' => 'https://v.pinimg.com/videos/a.mp4', 'width' => { 'x' => 1 }, 'height' => [] }
+      }
+    }
+    assert_equal 'https://v.pinimg.com/videos/a.mp4', PinterestDL::Extractors::PinData.first_video_url(pin)
+  end
+
   def test_extracts_from_html_fixtures_across_pinterest_layouts
     pws = PinterestDL::Extractors::PinData.extract(read_fixture('pin_pws.html'), '445566')
     assert_equal 'https://i.pinimg.com/originals/aa/bb/cc/arch.png', pws[:image_url]

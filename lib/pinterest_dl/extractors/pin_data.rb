@@ -2,6 +2,7 @@
 
 require 'json'
 require_relative 'image'
+require_relative 'video'
 
 module PinterestDL
   module Extractors
@@ -128,17 +129,32 @@ module PinterestDL
         end
       end
 
+      def hash_dig(value, *keys)
+        keys.each do |key|
+          return nil unless value.is_a?(Hash)
+
+          value = value[key]
+        end
+        value
+      end
+
+      def integer_value(value)
+        return value.to_i if value.is_a?(Numeric)
+
+        value.to_s.to_i
+      end
+
       def extract_creator(pin)
-        pin.dig('pinner', 'username') ||
-          pin.dig('pinner', 'full_name') ||
-          pin.dig('native_creator', 'username') ||
-          pin.dig('origin_pinner', 'username')
+        hash_dig(pin, 'pinner', 'username') ||
+          hash_dig(pin, 'pinner', 'full_name') ||
+          hash_dig(pin, 'native_creator', 'username') ||
+          hash_dig(pin, 'origin_pinner', 'username')
       end
 
       def best_image_url(pin)
         return nil unless pin.is_a?(Hash)
 
-        orig = pin.dig('images', 'orig', 'url') || pin.dig('images', 'originals', 'url')
+        orig = hash_dig(pin, 'images', 'orig', 'url') || hash_dig(pin, 'images', 'originals', 'url')
         return orig if orig.is_a?(String) && !orig.empty?
 
         images = pin['images'] || pin['image_spec']
@@ -167,8 +183,8 @@ module PinterestDL
       def score_image_variant(bucket_key, entry)
         key = bucket_key.to_s.downcase
         priority = IMAGE_BUCKET_PRIORITY[key] || 0
-        width = entry['width'].to_i
-        height = entry['height'].to_i
+        width = integer_value(entry['width'])
+        height = integer_value(entry['height'])
         area = width.positive? && height.positive? ? (width * height) : 0
         url_score = Image.score_url_quality(entry['url']) * 1_000
         priority + area + url_score
@@ -243,7 +259,7 @@ module PinterestDL
       def first_video_url(pin)
         return nil unless pin.is_a?(Hash)
 
-        video_list = pin.dig('videos', 'video_list')
+        video_list = hash_dig(pin, 'videos', 'video_list')
         video_list = deep_find(pin['story_pin_data'], 'video_list') unless video_list.is_a?(Hash)
         video_list = deep_find(pin['CloseupContent'], 'video_list') unless video_list.is_a?(Hash)
         best_video(video_list)
@@ -255,7 +271,7 @@ module PinterestDL
         formats = video_list.values.select { |v| v.is_a?(Hash) && v['url'].is_a?(String) && !v['url'].empty? }
         mp4s = formats.select { |v| v['url'].include?('.mp4') }
         best = mp4s.max_by do |v|
-          area = v['width'].to_i * v['height'].to_i
+          area = integer_value(v['width']) * integer_value(v['height'])
           area.positive? ? area : Video.score_video_url(v['url'])
         end
         return best['url'] if best

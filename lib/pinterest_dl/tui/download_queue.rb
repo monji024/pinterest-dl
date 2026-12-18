@@ -37,6 +37,9 @@ module PinterestDL
         @items = []
         @next_id = 1
         @completed_total = 0
+        @reserved_paths = {}
+        @active_attempts = {}
+        @attempt_sequence = 0
         @control_flags = {}
         @mutex = Mutex.new
         @work_queue = Queue.new
@@ -71,12 +74,11 @@ module PinterestDL
         pruned = @mutex.synchronize do
           before = @items.size
           @items.reject! do |item|
-            if item.status == :completed && item.finished_at && (now - item.finished_at) >= ttl
-              @control_flags.delete(item.id)
-              true
-            else
-              false
+            expired = item.status == :completed && item.finished_at && (now - item.finished_at) >= ttl
+            if expired && !@active_attempts.key?(item.id) && @reserved_paths[item.dest_path] == item.id
+              @reserved_paths.delete(item.dest_path)
             end
+            expired
           end
           before != @items.size
         end
@@ -89,10 +91,11 @@ module PinterestDL
         raise ArgumentError, 'Pin has no downloadable media URL' if url.to_s.strip.empty?
 
         FileUtils.mkdir_p(output_dir)
-        filename = build_filename(pin, url, media_type)
-        dest_path = File.join(output_dir, filename)
+        base_filename = build_filename(pin, url, media_type)
 
         item = @mutex.synchronize do
+          filename = unique_filename_unlocked(output_dir, base_filename)
+          dest_path = File.join(output_dir, filename)
           created = Item.new(
             id: @next_id,
             pin_id: pin[:id].to_s,
@@ -111,7 +114,7 @@ module PinterestDL
           )
           @next_id += 1
           @items << created
-          @control_flags[created.id] = nil
+          @reserved_paths[dest_path] = created.id
           created.dup
         end
 
@@ -137,10 +140,10 @@ module PinterestDL
 
           if item.status == :queued
             item.status = :paused
-            @control_flags[item_id] = :pause
             true
           elsif item.status == :downloading
-            @control_flags[item_id] = :pause
+            token = @active_attempts[item.id]
+            @control_flags[token] = :pause if token
             true
           else
             false
@@ -157,7 +160,6 @@ module PinterestDL
 
           item.status = :queued
           item.error_message = nil
-          @control_flags[item_id] = nil
           true
         end
         if requeue
@@ -176,11 +178,18 @@ module PinterestDL
             item.status = :cancelled
             item.speed = 0.0
             item.eta = nil
-            @control_flags[item_id] = :cancel
             cleanup_part_file(item.dest_path)
             true
           elsif item.status == :downloading
-            @control_flags[item_id] = :cancel
+            token = @active_attempts[item.id]
+            if token
+              @control_flags[token] = :cancel
+            else
+              item.status = :cancelled
+              item.speed = 0.0
+              item.eta = nil
+              cleanup_attempt_files(item.dest_path)
+            end
             true
           else
             false
@@ -195,10 +204,13 @@ module PinterestDL
           item = find_item_unlocked(item_id)
           return false unless item
 
-          @control_flags[item_id] = :cancel if item.status == :downloading
+          token = @active_attempts[item.id]
+          @control_flags[token] = :cancel if token
           cleanup_part_file(item.dest_path)
           @items.delete(item)
-          @control_flags.delete(item_id)
+          if !token && @reserved_paths[item.dest_path] == item.id
+            @reserved_paths.delete(item.dest_path)
+          end
           true
         end
         notify_update if removed
@@ -234,58 +246,61 @@ module PinterestDL
       end
 
       def process_item(item_id)
-        snapshot = @mutex.synchronize do
+        snapshot = nil
+        token = nil
+        @mutex.synchronize do
           item = find_item_unlocked(item_id)
-          next nil unless item&.status == :queued
+          next unless item&.status == :queued
 
           item.status = :downloading
           item.started_at = monotonic_now
           item.error_message = nil
-          @control_flags[item_id] = nil
-          item.dup
+          @attempt_sequence += 1
+          token = @attempt_sequence
+          @active_attempts[item.id] = token
+          @control_flags[token] = nil
+          snapshot = item.dup
         end
         return unless snapshot
 
         notify_update
-        execute_real_download(snapshot)
+        execute_real_download(snapshot, token)
       end
 
-      def execute_real_download(snapshot)
+      def execute_real_download(snapshot, token)
         @session.download(
           snapshot.url,
           path: snapshot.dest_path,
           overwrite: true,
           resume: true
         ) do |progress|
-          check_control_signal!(snapshot.id)
-          update_item_progress(snapshot.id, progress)
+          check_control_signal!(snapshot.id, token)
+          update_item_progress(snapshot.id, progress, token)
         end
 
-        mark_completed(snapshot.id, snapshot.dest_path)
+        complete_attempt(snapshot, token)
       rescue PauseSignal
-        mark_paused(snapshot.id)
+        pause_attempt(snapshot, token)
       rescue CancelSignal
-        cleanup_part_file(snapshot.dest_path)
-        mark_cancelled(snapshot.id)
+        cancel_attempt(snapshot, token)
       rescue PinterestDL::Error, StandardError => e
-        flag = @mutex.synchronize { @control_flags[snapshot.id] }
-        if flag == :pause
-          mark_paused(snapshot.id)
-        elsif flag == :cancel
-          cleanup_part_file(snapshot.dest_path)
-          mark_cancelled(snapshot.id)
-        else
-          mark_failed(snapshot.id, e.message)
-        end
+        fail_attempt(snapshot, token, e)
+      ensure
+        finish_attempt(snapshot, token)
       end
 
-      def check_control_signal!(item_id)
-        flag = @mutex.synchronize { @control_flags[item_id] }
+      def check_control_signal!(item_id, token)
+        flag = @mutex.synchronize do
+          current = @control_flags[token]
+          item = find_item_unlocked(item_id)
+          current = :cancel if current.nil? && (@active_attempts[item_id] != token || item.nil?)
+          current
+        end
         raise PauseSignal if flag == :pause
         raise CancelSignal if flag == :cancel
       end
 
-      def update_item_progress(item_id, progress)
+      def update_item_progress(item_id, progress, token)
         received = progress.is_a?(Hash) ? progress[:received].to_i : progress.to_i
         total = progress.is_a?(Hash) ? progress[:total] : nil
         speed = progress.is_a?(Hash) ? progress[:speed].to_f : 0.0
@@ -294,7 +309,7 @@ module PinterestDL
 
         @mutex.synchronize do
           item = find_item_unlocked(item_id)
-          next unless item
+          next unless item && @active_attempts[item_id] == token
 
           item.bytes_received = received
           item.total_bytes = total if total&.positive?
@@ -304,58 +319,128 @@ module PinterestDL
         notify_update
       end
 
-      def mark_completed(item_id, dest_path)
-        final_size = File.exist?(dest_path) ? File.size(dest_path) : nil
-        @mutex.synchronize do
-          item = find_item_unlocked(item_id)
-          next unless item
-
-          item.status = :completed
-          item.bytes_received = final_size if final_size
-          item.total_bytes = final_size if final_size
-          item.speed = 0.0
-          item.eta = 0.0
-          item.finished_at = monotonic_now
-          @completed_total += 1
+      def complete_attempt(snapshot, token)
+        outcome = @mutex.synchronize do
+          item = find_item_unlocked(snapshot.id)
+          current = @active_attempts[snapshot.id] == token
+          if current && item && @control_flags[token] != :cancel
+            final_size = File.exist?(snapshot.dest_path) ? File.size(snapshot.dest_path) : nil
+            item.status = :completed
+            item.bytes_received = final_size if final_size
+            item.total_bytes = final_size if final_size
+            item.speed = 0.0
+            item.eta = 0.0
+            item.finished_at = monotonic_now
+            @completed_total += 1
+            release_attempt_locked(snapshot.id, token)
+            :completed
+          else
+            if current && item
+              item.status = :cancelled
+              item.speed = 0.0
+              item.eta = nil
+            end
+            if current
+              cleanup_attempt_files(snapshot.dest_path)
+              release_attempt_locked(snapshot.id, token)
+              :cancelled
+            else
+              :ignored
+            end
+          end
         end
-        notify_update
+        notify_update unless outcome == :ignored
       end
 
-      def mark_paused(item_id)
-        @mutex.synchronize do
-          item = find_item_unlocked(item_id)
-          next unless item
+      def pause_attempt(snapshot, token)
+        outcome = @mutex.synchronize do
+          next :ignored unless @active_attempts[snapshot.id] == token
 
-          item.status = :paused
-          item.speed = 0.0
-          item.eta = nil
+          item = find_item_unlocked(snapshot.id)
+          if item.nil? || @control_flags[token] == :cancel
+            if item
+              item.status = :cancelled
+              item.speed = 0.0
+              item.eta = nil
+            end
+            cleanup_attempt_files(snapshot.dest_path)
+            release_attempt_locked(snapshot.id, token)
+            :cancelled
+          else
+            item.status = :paused
+            item.speed = 0.0
+            item.eta = nil
+            release_attempt_locked(snapshot.id, token)
+            :paused
+          end
         end
-        notify_update
+        notify_update unless outcome == :ignored
       end
 
-      def mark_cancelled(item_id)
-        @mutex.synchronize do
-          item = find_item_unlocked(item_id)
-          next unless item
+      def cancel_attempt(snapshot, token)
+        changed = @mutex.synchronize do
+          next false unless @active_attempts[snapshot.id] == token
 
-          item.status = :cancelled
-          item.speed = 0.0
-          item.eta = nil
+          item = find_item_unlocked(snapshot.id)
+          if item
+            item.status = :cancelled
+            item.speed = 0.0
+            item.eta = nil
+          end
+          cleanup_attempt_files(snapshot.dest_path)
+          release_attempt_locked(snapshot.id, token)
+          true
         end
-        notify_update
+        notify_update if changed
       end
 
-      def mark_failed(item_id, message)
-        @mutex.synchronize do
-          item = find_item_unlocked(item_id)
-          next unless item
+      def fail_attempt(snapshot, token, error)
+        outcome = @mutex.synchronize do
+          next :ignored unless @active_attempts[snapshot.id] == token
 
-          item.status = :failed
-          item.speed = 0.0
-          item.eta = nil
-          item.error_message = message.to_s
+          item = find_item_unlocked(snapshot.id)
+          flag = @control_flags[token]
+          if item.nil? || flag == :cancel
+            if item
+              item.status = :cancelled
+              item.speed = 0.0
+              item.eta = nil
+            end
+            cleanup_attempt_files(snapshot.dest_path)
+            release_attempt_locked(snapshot.id, token)
+            :cancelled
+          elsif flag == :pause
+            item.status = :paused
+            item.speed = 0.0
+            item.eta = nil
+            release_attempt_locked(snapshot.id, token)
+            :paused
+          else
+            item.status = :failed
+            item.speed = 0.0
+            item.eta = nil
+            item.error_message = error.message.to_s
+            release_attempt_locked(snapshot.id, token)
+            :failed
+          end
         end
-        notify_update
+        notify_update unless outcome == :ignored
+      end
+
+      def release_attempt_locked(item_id, token)
+        @control_flags.delete(token)
+        @active_attempts.delete(item_id) if @active_attempts[item_id] == token
+      end
+
+      def finish_attempt(snapshot, token)
+        @mutex.synchronize do
+          @control_flags.delete(token)
+          @active_attempts.delete(snapshot.id) if @active_attempts[snapshot.id] == token
+          still_listed = @items.any? { |item| item.id == snapshot.id }
+          if !still_listed && @reserved_paths[snapshot.dest_path] == snapshot.id
+            @reserved_paths.delete(snapshot.dest_path)
+          end
+        end
       end
 
       def resolve_media_url(pin, quality:, video_quality:)
@@ -379,6 +464,34 @@ module PinterestDL
         when :'1080p' then str.sub(%r{/(?:720p|480p|360p)/}, '/1080p/')
         else str
         end
+      end
+
+      def unique_filename_unlocked(output_dir, filename)
+        extension = File.extname(filename)
+        stem = File.basename(filename, extension)
+        counter = 2
+        candidate = filename
+        loop do
+          path = File.join(output_dir, candidate)
+          taken = @reserved_paths.key?(path) ||
+                  @items.any? { |item| item.dest_path == path } ||
+                  (File.exist?(path) && File.size(path).positive?) ||
+                  part_file_present?(path)
+          return candidate unless taken
+
+          candidate = "#{stem}_#{counter}#{extension}"
+          counter += 1
+        end
+      end
+
+      def part_file_present?(path)
+        directory = File.dirname(path)
+        base = File.basename(path)
+        Dir.children(directory).any? do |entry|
+          entry == "#{base}.part" || entry.start_with?("#{base}.part.")
+        end
+      rescue SystemCallError
+        false
       end
 
       def build_filename(pin, url, media_type)
@@ -405,6 +518,11 @@ module PinterestDL
       def cleanup_part_file(dest_path)
         part = "#{dest_path}.part"
         FileUtils.rm_f(part) if File.exist?(part)
+      end
+
+      def cleanup_attempt_files(dest_path)
+        cleanup_part_file(dest_path)
+        FileUtils.rm_f(dest_path) if File.exist?(dest_path)
       end
 
       def find_item_unlocked(item_id)

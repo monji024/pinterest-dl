@@ -59,4 +59,23 @@ class ConfigurationTest < Minitest::Test
     refute_includes io.string, 'csrf777'
     assert_includes io.string, '[REDACTED]'
   end
+
+  def test_dup_does_not_share_logger
+    copy = @config.dup
+    refute_same @config.logger, copy.logger
+    copy.logger.level = Logger::DEBUG
+    refute_equal Logger::DEBUG, @config.logger.level
+  end
+
+  def test_dup_preserves_custom_logger_singleton_methods
+    logger = Logger.new(StringIO.new)
+    logger.define_singleton_method(:custom_marker) { :kept }
+    @config.logger = logger
+
+    copy = @config.dup
+
+    refute_same logger, copy.logger
+    assert_equal :kept, copy.logger.custom_marker
+    assert_equal :kept, @config.logger.custom_marker
+  end
 end

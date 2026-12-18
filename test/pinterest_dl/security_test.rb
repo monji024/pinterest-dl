@@ -36,6 +36,22 @@ class SecurityTest < Minitest::Test
     end
   end
 
+  def test_redacts_credentials_in_scheme_and_ssrf_errors
+    error = assert_raises(PinterestDL::InvalidURLError) do
+      PinterestDL::Security.parse_and_validate_url!('ftp://user:supersecret@example.com/file.jpg')
+    end
+    refute_includes error.message, 'supersecret'
+    refute_includes error.url.to_s, 'supersecret'
+    assert_includes error.message, '[REDACTED]'
+
+    uri = URI.parse('https://user:supersecret@127.0.0.1/private')
+    ssrf = assert_raises(PinterestDL::SSRFError) do
+      PinterestDL::Security.validate_ssrf!(uri, uri.to_s)
+    end
+    refute_includes ssrf.message, 'supersecret'
+    refute_includes ssrf.url.to_s, 'supersecret'
+  end
+
   def test_recognizes_pinterest_and_pinimg_hosts_accurately
     assert PinterestDL::Security.pinterest_host?('www.pinterest.com')
     assert PinterestDL::Security.pinterest_host?('de.pinterest.com')
@@ -76,5 +92,14 @@ class SecurityTest < Minitest::Test
     refute_includes cleaned, 'tok999'
     refute_includes cleaned, 'my_pass'
     assert_includes cleaned, '[REDACTED]'
+  end
+
+  def test_redacts_credentials_through_last_at_sign_without_touching_path_or_query
+    raw = 'GET https://user:first@evil:second@example.com/path@v1?q=a@b#frag@c'
+    cleaned = PinterestDL::Security.redact(raw)
+
+    refute_includes cleaned, 'user:first'
+    refute_includes cleaned, 'evil:second'
+    assert_includes cleaned, 'https://[REDACTED]@example.com/path@v1?q=a@b#frag@c'
   end
 end

@@ -40,9 +40,14 @@ module PinterestDL
 
     def parse_url(board_url)
       url = board_url.to_s.strip
-      raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{board_url}", url: board_url) if url.empty?
+      safe_url = PinterestDL::Security.redact(board_url.to_s)
+      raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{safe_url}", url: safe_url) if url.empty?
 
       uri = URI.parse(url)
+      if uri.user || uri.password
+        raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{safe_url}", url: safe_url)
+      end
+
       if Security.shortener_host?(uri.host)
         @client.raw_get(url)
         url = @client.last_url.to_s
@@ -55,11 +60,11 @@ module PinterestDL
               Security.pinterest_host?(uri.host) &&
               [2, 3].include?(parts.size) &&
               !RESERVED_PATHS.include?(parts.first.to_s.downcase)
-      raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{board_url}", url: board_url) unless valid
+      raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{safe_url}", url: safe_url) unless valid
 
       parts
     rescue URI::InvalidURIError => e
-      raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{board_url}", url: board_url, cause_error: e)
+      raise PinterestDL::InvalidURLError.new("Not a Pinterest board URL: #{safe_url}", url: safe_url, cause_error: e)
     end
 
     def start_session(username, slug)
@@ -96,7 +101,7 @@ module PinterestDL
 
     def find_board_id(username, slug)
       json = call_resource('BoardResource', username: username, slug: slug, field_set_key: 'detailed')
-      data = json.dig('resource_response', 'data')
+      data = dig_hash(json, 'resource_response', 'data')
       id = data.is_a?(Hash) && data['id']
       raise PinterestDL::NotFoundError, "Board not found: #{username}/#{slug} (private boards need --cookies)" unless id
 
@@ -123,7 +128,7 @@ module PinterestDL
 
     def find_section_id(board_id, slug)
       json = call_resource('BoardSectionsResource', board_id: board_id)
-      data = json.dig('resource_response', 'data')
+      data = dig_hash(json, 'resource_response', 'data')
       found = data.is_a?(Array) && data.find { |s| s.is_a?(Hash) && s['slug'].to_s.casecmp?(slug.to_s) }
       raise PinterestDL::NotFoundError, "Section not found: #{slug}" unless found
 
@@ -134,11 +139,20 @@ module PinterestDL
       req_options = bookmarks && !bookmarks.empty? ? options.merge(bookmarks: bookmarks) : options
       json = call_resource(resource, req_options)
 
-      data = json.dig('resource_response', 'data')
+      data = dig_hash(json, 'resource_response', 'data')
       pins = data.is_a?(Array) ? data.filter_map { |r| build_pin(r) } : []
-      next_bookmarks = json.dig('resource_response', 'bookmark') ||
-                       json.dig('resource', 'options', 'bookmarks')
+      next_bookmarks = dig_hash(json, 'resource_response', 'bookmark') ||
+                       dig_hash(json, 'resource', 'options', 'bookmarks')
       { pins: pins, bookmarks: Array(next_bookmarks) }
+    end
+
+    def dig_hash(value, *keys)
+      keys.each do |key|
+        return nil unless value.is_a?(Hash)
+
+        value = value[key]
+      end
+      value
     end
 
     def call_resource(name, options)
