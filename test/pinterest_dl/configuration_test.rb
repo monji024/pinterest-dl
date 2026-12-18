@@ -59,4 +59,11 @@ class ConfigurationTest < Minitest::Test
     refute_includes io.string, 'csrf777'
     assert_includes io.string, '[REDACTED]'
   end
+
+  def test_dup_does_not_share_logger
+    copy = @config.dup
+    refute_same @config.logger, copy.logger
+    copy.logger.level = Logger::DEBUG
+    refute_equal Logger::DEBUG, @config.logger.level
+  end
 end

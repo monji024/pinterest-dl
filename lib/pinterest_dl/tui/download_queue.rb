@@ -89,10 +89,11 @@ module PinterestDL
         raise ArgumentError, 'Pin has no downloadable media URL' if url.to_s.strip.empty?
 
         FileUtils.mkdir_p(output_dir)
-        filename = build_filename(pin, url, media_type)
-        dest_path = File.join(output_dir, filename)
+        base_filename = build_filename(pin, url, media_type)
 
         item = @mutex.synchronize do
+          filename = unique_filename_unlocked(output_dir, base_filename)
+          dest_path = File.join(output_dir, filename)
           created = Item.new(
             id: @next_id,
             pin_id: pin[:id].to_s,
@@ -198,7 +199,7 @@ module PinterestDL
           @control_flags[item_id] = :cancel if item.status == :downloading
           cleanup_part_file(item.dest_path)
           @items.delete(item)
-          @control_flags.delete(item_id)
+          @control_flags.delete(item_id) unless item.status == :downloading
           true
         end
         notify_update if removed
@@ -277,6 +278,8 @@ module PinterestDL
         else
           mark_failed(snapshot.id, e.message)
         end
+      ensure
+        @mutex.synchronize { @control_flags.delete(snapshot.id) }
       end
 
       def check_control_signal!(item_id)
@@ -378,6 +381,22 @@ module PinterestDL
         when :'480p' then str.sub(%r{/(?:1080p|720p|360p)/}, '/480p/')
         when :'1080p' then str.sub(%r{/(?:720p|480p|360p)/}, '/1080p/')
         else str
+        end
+      end
+
+      def unique_filename_unlocked(output_dir, filename)
+        extension = File.extname(filename)
+        stem = File.basename(filename, extension)
+        counter = 2
+        candidate = filename
+        loop do
+          path = File.join(output_dir, candidate)
+          taken = @items.any? { |item| item.dest_path == path } ||
+                  (File.exist?(path) && File.size(path).positive?)
+          return candidate unless taken
+
+          candidate = "#{stem}_#{counter}#{extension}"
+          counter += 1
         end
       end
 

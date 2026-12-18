@@ -60,4 +60,9 @@ class ImageExtractorTest < Minitest::Test
     result = PinterestDL::Extractors::Image.extract(html, quality: :'236x')
     assert_equal 'https://i.pinimg.com/236x/aa/bb/img.jpg', result
   end
+
+  def test_apply_quality_handles_nil_quality
+    url = 'https://i.pinimg.com/originals/aa/bb/img.jpg'
+    assert_equal url, PinterestDL::Extractors::Image.apply_quality(url, nil)
+  end
 end

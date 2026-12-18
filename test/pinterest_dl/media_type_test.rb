@@ -26,4 +26,11 @@ class MediaTypeTest < Minitest::Test
     assert_equal :video, PinterestDL::MediaType.parse('video')
     assert_raises(ArgumentError) { PinterestDL::MediaType.parse(:gif) }
   end
+
+  def test_empty_media_urls_are_not_treated_as_media
+    pins = [{ id: '1', image_url: 'https://i.pinimg.com/originals/a.jpg', video_url: '' }]
+
+    assert_equal(['1'], PinterestDL::MediaType.filter(pins, :image).map { |p| p[:id] })
+    assert_empty PinterestDL::MediaType.filter(pins, :video)
+  end
 end

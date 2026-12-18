@@ -92,7 +92,7 @@ module PinterestDL
       def apply_quality(url, quality)
         return url unless url.to_s.match?(/i\d*\.pinimg\.com/i)
 
-        target = QUALITY_PATH[quality.to_sym]
+        target = QUALITY_PATH[quality.to_s.to_sym]
         return url unless target
 
         url.sub(%r{/#{BUCKET_REGEX}/}, "/#{target}/")

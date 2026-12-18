@@ -33,6 +33,7 @@ module PinterestDL
       @cookies = other.cookies&.dup
       @user_agent = other.user_agent&.dup
       @proxy = other.proxy&.dup
+      @logger = other.logger.dup
     end
 
     def reset!

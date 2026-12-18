@@ -42,6 +42,14 @@ module PinterestDL
     CONTENT_RANGE_REGEX = %r{\Abytes\s+(\d+)-(\d+)/(\d+|\*)\z}i
     UNSATISFIED_RANGE_REGEX = %r{\Abytes\s+\*/(\d+)\z}i
 
+    @download_locks = {}
+    @download_locks_mutex = Mutex.new
+
+    def self.lock_for(path)
+      key = File.expand_path(path.to_s)
+      @download_locks_mutex.synchronize { @download_locks[key] ||= Mutex.new }
+    end
+
     def initialize(client: PinterestDL::Client.new, config: PinterestDL.config)
       @client = client
       @config = config
@@ -55,10 +63,50 @@ module PinterestDL
       raise ArgumentError, 'url must not be nil/empty' if url.to_s.strip.empty?
       raise ArgumentError, 'path must not be nil/empty' if path.to_s.strip.empty?
 
+      lock = Downloader.lock_for(path)
+      if lock.try_lock
+        begin
+          download_file(
+            url,
+            path: path,
+            overwrite: overwrite,
+            resume: resume,
+            max_size: max_size,
+            max_speed: max_speed,
+            verify_content: verify_content,
+            collision_strategy: collision_strategy,
+            progress_bar: progress_bar,
+            &on_progress
+          )
+        ensure
+          lock.unlock
+        end
+      else
+        download_file(
+          url,
+          path: path,
+          overwrite: overwrite,
+          resume: resume,
+          max_size: max_size,
+          max_speed: max_speed,
+          verify_content: verify_content,
+          collision_strategy: collision_strategy,
+          progress_bar: progress_bar,
+          concurrent: true,
+          &on_progress
+        )
+      end
+    end
+
+    private
+
+    def download_file(url, path:, overwrite: nil, resume: nil, max_size: nil, max_speed: nil,
+                      verify_content: nil, collision_strategy: nil, progress_bar: nil, concurrent: false, &on_progress)
       validate_download_url!(url)
       strategy = validate_collision_strategy!(collision_strategy) if collision_strategy
       should_overwrite = resolve_bool(overwrite, :overwrite, true)
       should_resume = resolve_bool(resume, :resume, false)
+      should_resume = false if concurrent
       size_limit = max_size || (@config.respond_to?(:max_file_size) ? @config.max_file_size : nil)
       speed_limit = parse_speed_limit(max_speed || (@config.respond_to?(:max_speed) ? @config.max_speed : nil))
       should_verify = resolve_bool(verify_content, :verify_content_type, true)
@@ -89,9 +137,11 @@ module PinterestDL
       )
       progress_bar&.finish(final_bytes: bytes_written)
 
-      if should_verify && bytes_written.positive?
-        MediaValidator.validate_file_content!(part_path, url: url)
+      if bytes_written.zero?
+        raise IncompleteDownloadError.new("Downloaded file at #{target_path} is empty (0 bytes)", url: url, received_bytes: 0)
       end
+
+      MediaValidator.validate_file_content!(part_path, url: url) if should_verify
 
       atomic_move!(part_path, target_path)
       target_path
@@ -99,6 +149,9 @@ module PinterestDL
       cleanup_part(part_path)
       raise
     rescue IncompleteDownloadError
+      cleanup_part(part_path) unless should_resume && File.exist?(part_path) && File.size(part_path).positive?
+      raise
+    rescue NetworkError
       cleanup_part(part_path) unless should_resume
       raise
     rescue PinterestDL::Error
@@ -111,9 +164,11 @@ module PinterestDL
       cleanup_part(part_path)
       raise DiskSpaceError.new("Permission or read-only storage error at #{target_path}: #{e.message}", url: url, cause_error: e)
     rescue StandardError => e
-      cleanup_part(part_path)
+      cleanup_part(part_path) unless should_resume
       raise PinterestDL::DownloadError.new("Could not download #{url} to #{target_path}: #{e.message}", url: url, cause_error: e)
     end
+
+    public
 
     def download_batch(urls, dir:, filename: nil, concurrency: nil, overwrite: nil,
                        resume: nil, deduplicate: nil, collision_strategy: nil,
@@ -405,13 +460,17 @@ module PinterestDL
 
     def stream_to_part(url, part_path, headers:, resumed_offset:, max_size:, max_speed:, verify_content:, progress_bar:, &on_progress)
       plan = nil
+      planned_response = nil
       received_body_bytes = 0
       total_written = 0
       file_handle = nil
       started_at = monotonic_now
 
       final_response = @client.stream_get(url, headers: headers) do |chunk, response|
-        if file_handle.nil?
+        unless response.equal?(planned_response)
+          file_handle.close if file_handle && !file_handle.closed?
+          file_handle = nil
+          planned_response = response
           plan = prepare_response_plan!(
             response,
             url: url,
@@ -419,7 +478,9 @@ module PinterestDL
             max_size: max_size,
             verify_content: verify_content
           )
+          received_body_bytes = 0
           total_written = plan[:effective_offset]
+          File.truncate(part_path, plan[:effective_offset]) if plan[:write_mode] == 'ab' && File.exist?(part_path)
           file_handle = File.open(part_path, plan[:write_mode])
         end
 

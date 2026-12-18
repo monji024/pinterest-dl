@@ -50,6 +50,27 @@ class BoardTest < Minitest::Test
     assert_raises(PinterestDL::InvalidURLError) { board.call('https://evil.org/someuser/someboard/?ref=pin.it/abc') }
   end
 
+  def test_redacts_credentials_in_invalid_url_error
+    board = PinterestDL::Board.new(client: FakeClient.new, config: PinterestDL::Configuration.new)
+    error = assert_raises(PinterestDL::InvalidURLError) do
+      board.call('https://user:supersecret@www.pinterest.com/someuser/someboard/')
+    end
+    refute_includes error.message, 'supersecret'
+    refute_includes error.url.to_s, 'supersecret'
+    assert_includes error.message, '[REDACTED]'
+  end
+
+  def test_handles_malformed_resource_responses
+    ['{"resource_response":[]}', '{"resource_response":"bad"}', '{"resource_response":{"data":"bad"}}', 'null'].each do |body|
+      client = FakeClient.new({ BOARD_PAGE => '<html></html>', /BoardResource/ => body })
+      board = PinterestDL::Board.new(client: client, config: PinterestDL::Configuration.new)
+      assert_raises(PinterestDL::NotFoundError) { board.call('https://www.pinterest.com/someuser/someboard/') }
+    end
+
+    board, = build_board('{"resource_response":[]}')
+    assert_equal [], board.call('https://www.pinterest.com/someuser/someboard/')
+  end
+
   def test_fetches_pins_using_board_id_and_csrf_token
     board, client = build_board(
       feed_json([{ id: '1', title: 'Pin one', images: { orig: { url: 'https://i.pinimg.com/originals/a.jpg' } } }]),

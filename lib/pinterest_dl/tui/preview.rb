@@ -497,7 +497,7 @@ module PinterestDL
       end
 
       def candidate_urls(url, large:)
-        sized = if url.include?('i.pinimg.com/')
+        sized = if url.match?(%r{https?://i\d*\.pinimg\.com/}i)
                   target = large ? '736x' : '474x'
                   url.sub(%r{/(?:originals|\d+x)/}, "/#{target}/")
                 else

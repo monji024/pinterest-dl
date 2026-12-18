@@ -112,4 +112,54 @@ class TUIDownloadQueueTest < Minitest::Test
       queue&.shutdown
     end
   end
+
+  def test_remove_keeps_cancel_signal_active_for_running_worker
+    Dir.mktmpdir do |dir|
+      gate = Queue.new
+      started = Queue.new
+      session = StubSession.new(behavior: lambda do |_url, path, progress|
+        File.binwrite("#{path}.part", 'PARTIAL')
+        started << true
+        gate.pop
+        progress&.call({ received: 7, total: 100, speed: 10.0 })
+        File.binwrite(path, 'SHOULD_NOT_BE_WRITTEN')
+      end)
+
+      queue = PinterestDL::TUI::DownloadQueue.new(session: session, output_dir: dir)
+      pin = { id: '304', title: 'Slow Pin', image_url: 'https://i.pinimg.com/originals/slow.jpg', video_url: nil }
+
+      item = queue.enqueue(pin)
+      started.pop
+      assert queue.remove(item.id)
+      gate << true
+      queue.shutdown
+
+      refute File.exist?(item.dest_path)
+    ensure
+      queue&.shutdown
+    end
+  end
+
+  def test_enqueue_assigns_unique_destinations_for_colliding_filenames
+    Dir.mktmpdir do |dir|
+      session = StubSession.new(behavior: lambda do |url, path, progress|
+        File.binwrite(path, url)
+        progress&.call({ received: 1, total: 1, speed: 1.0 })
+        path
+      end)
+      queue = PinterestDL::TUI::DownloadQueue.new(session: session, output_dir: dir)
+      pin_a = { id: '1000001', title: 'Same Title', image_url: 'https://i.pinimg.com/originals/a.jpg', video_url: nil }
+      pin_b = { id: '2000001', title: 'Same Title', image_url: 'https://i.pinimg.com/originals/b.jpg', video_url: nil }
+
+      item_a = queue.enqueue(pin_a)
+      item_b = queue.enqueue(pin_b)
+      refute_equal item_a.dest_path, item_b.dest_path
+
+      wait_until { queue.completed_count == 2 }
+      assert_equal pin_a[:image_url], File.binread(item_a.dest_path)
+      assert_equal pin_b[:image_url], File.binread(item_b.dest_path)
+    ensure
+      queue&.shutdown
+    end
+  end
 end

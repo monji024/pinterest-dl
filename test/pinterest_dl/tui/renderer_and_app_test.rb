@@ -164,4 +164,68 @@ class TUIRendererAndAppTest < Minitest::Test
     assert_equal './downloads', called_with[:output_dir]
     assert_kind_of PinterestDL::Session, called_with[:session]
   end
+
+  def test_preview_builds_resized_candidates_for_numbered_pinimg_hosts
+    theme = PinterestDL::TUI::Theme.new(color_mode: :mono)
+    icons = PinterestDL::TUI::Icons.new(theme: theme)
+    preview = PinterestDL::TUI::Preview.new(theme: theme, icons: icons, external_tools: false)
+    url = 'https://i1.pinimg.com/originals/a.jpg'
+
+    assert_equal ['https://i1.pinimg.com/736x/a.jpg', url], preview.send(:candidate_urls, url, large: true)
+  end
+
+  def test_stale_search_does_not_overwrite_newer_results
+    session_class = Class.new do
+      attr_reader :first_started, :first_release
+
+      def initialize
+        @first_started = Queue.new
+        @first_release = Queue.new
+      end
+
+      def config
+        @config ||= PinterestDL::Configuration.new
+      end
+
+      def search(query, **_options)
+        if query == 'first'
+          @first_started << true
+          @first_release.pop
+          [{ id: 'first', title: 'First', image_url: 'https://i.pinimg.com/originals/f.jpg', video_url: nil }]
+        else
+          [{ id: 'second', title: 'Second', image_url: 'https://i.pinimg.com/originals/s.jpg', video_url: nil }]
+        end
+      end
+    end
+    session = session_class.new
+    Dir.mktmpdir do |dir|
+      term = PinterestDL::TUI::Terminal.new(input: StringIO.new(''), output: StringIO.new, env: {})
+      app = PinterestDL::TUI::App.new(
+        session: session,
+        terminal: term,
+        theme: PinterestDL::TUI::Theme.new(color_mode: :mono),
+        output_dir: dir,
+        external_preview: false
+      )
+
+      app.perform_search('first', async: true)
+      session.first_started.pop
+      app.perform_search('second', async: true)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
+      loop do
+        break if app.state.all_pins.map { |p| p[:id] } == ['second']
+        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+        sleep 0.01
+      end
+      session.first_release << true
+      app.instance_variable_get(:@bg_threads).each { |thread| thread.join(2) }
+
+      loaded_ids = app.state.all_pins.map { |p| p[:id] }
+      assert_equal ['second'], loaded_ids
+      assert_equal 'second', app.state.search_query
+    ensure
+      app&.shutdown
+    end
+  end
 end

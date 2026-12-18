@@ -141,14 +141,16 @@ module PinterestDL
         'X-CSRFToken' => client.cookie('csrftoken') || 'undefined',
         'Referer' => "https://www.pinterest.com/pin/#{pin_id}/"
       }
-      pin = JSON.parse(client.get(uri.to_s, headers: headers, use_cache: false)).dig('resource_response', 'data')
+      parsed = JSON.parse(client.get(uri.to_s, headers: headers, use_cache: false).to_s)
+      response = parsed.is_a?(Hash) ? parsed['resource_response'] : nil
+      pin = response.is_a?(Hash) ? response['data'] : nil
       return nil unless pin.is_a?(Hash)
 
       {
         image_url: Extractors::PinData.best_image_url(pin),
         video_url: Extractors::PinData.first_video_url(pin)
       }
-    rescue PinterestDL::Error, JSON::ParserError => e
+    rescue PinterestDL::Error, JSON::ParserError, TypeError => e
       logger.debug(Security.redact("PinResource failed for pin #{pin_id}: #{e.message}"))
       nil
     end
@@ -184,12 +186,13 @@ module PinterestDL
 
     def validate_pin_url!(pin_url)
       str = pin_url.to_s.strip
-      raise InvalidURLError.new("Not a Pinterest pin URL: #{pin_url.inspect}", url: pin_url) unless str.match?(PIN_URL_PATTERN)
+      safe_url = Security.redact(pin_url.to_s)
+      raise InvalidURLError.new("Not a Pinterest pin URL: #{safe_url.inspect}", url: safe_url) unless str.match?(PIN_URL_PATTERN)
 
       uri = URI.parse(str)
-      raise InvalidURLError.new("Credentials not allowed in URL: #{pin_url.inspect}", url: pin_url) if uri.user || uri.password
+      raise InvalidURLError.new("Credentials not allowed in URL: #{safe_url.inspect}", url: safe_url) if uri.user || uri.password
     rescue URI::InvalidURIError => e
-      raise InvalidURLError.new("Not a Pinterest pin URL: #{pin_url.inspect}", url: pin_url, cause_error: e)
+      raise InvalidURLError.new("Not a Pinterest pin URL: #{safe_url.inspect}", url: safe_url, cause_error: e)
     end
   end
 end

@@ -96,4 +96,12 @@ class SearchTest < Minitest::Test
     assert_raises(ArgumentError) { search.call('   ') }
     assert_raises(PinterestDL::NotFoundError) { search.call('broken') }
   end
+
+  def test_handles_malformed_results_field
+    payload = { resource_response: { data: { results: 'not-an-array' }, bookmark: '-end-' } }.to_json
+    client = FakeClient.new({ SEARCH_PAGE => '<html></html>', /BaseSearchResource/ => payload })
+    search = PinterestDL::Search.new(client: client, config: PinterestDL::Configuration.new)
+
+    assert_equal [], search.call('broken-results')
+  end
 end
